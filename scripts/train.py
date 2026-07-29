@@ -105,7 +105,7 @@ def estimate_loss(
             )
             x, y = x.to(device), y.to(device)
             with ctx:
-                _, loss = model(x, targets=y)
+                _, loss, _ = model(x, targets=y)
             losses[k] = loss.item()
         out[split] = losses.mean().item()
     model.train()
@@ -395,7 +395,7 @@ def main():
 
             with ctx_sync:
                 with ctx:
-                    logits, loss = model(x, targets=y)
+                    logits, loss, _ = model(x, targets=y)
                     loss = loss / train_config.gradient_accumulation_steps
                 loss.backward()
 
