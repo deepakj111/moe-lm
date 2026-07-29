@@ -27,13 +27,18 @@ The attention block incorporates two major optimizations:
 - **Grouped-Query Attention (GQA)**: Instead of Multi-Head Attention (where every query head has a dedicated key/value head), GQA groups multiple query heads to share a single key/value head. This drastically reduces the memory bandwidth required for the KV cache during inference, allowing for faster decoding.
 - **Flash Attention**: The scaled dot-product attention is computed using PyTorch's `F.scaled_dot_product_attention`, which dispatches to memory-efficient CUDA kernels (like FlashAttention) under the hood. This eliminates the need to materialize the huge `(T, T)` attention matrix in VRAM.
 
-### 5. Sparse Mixture of Experts (MoE) & SwiGLU
+### 5. KV Caching for Inference
+To optimize autoregressive text generation, the model natively supports **KV Caching**.
+- **How it works**: Instead of recomputing the Key and Value matrices for the entire sequence at every generation step, the model caches the `K` and `V` tensors from previous tokens. For each new token, it only computes the `Q`, `K`, and `V` for that single token and appends the new `K` and `V` to the cache.
+- **Why**: This optimization reduces the computational complexity of each generation step from $O(T^2)$ to $O(T)$, fundamentally accelerating text sampling while maintaining exact mathematical equivalence.
+
+### 6. Sparse Mixture of Experts (MoE) & SwiGLU
 The standard dense MLP block is replaced with a **Sparse Mixture of Experts (MoE)** architecture using **SwiGLU** (Swish-Gated Linear Unit) networks for the individual experts.
 - **Router**: A gating network dynamically routes each token to the top-K (typically 2) experts out of N available experts.
 - **Why MoE**: This allows the model to scale its parameter count massively while keeping the active parameter count (and computational cost) per token low, a paradigm heavily utilized by GPT-4 and modern state-of-the-art models.
 - **SwiGLU Experts**: Instead of `ReLU(x * W1) * W2`, each expert uses a gating mechanism: `(x * W1 * Swish(x * W1)) * W3`. We use a hidden dimension expansion factor of `8/3` (rounded to a multiple of 256), rather than the traditional factor of `4`.
 
-### 6. Weight Initialization and Tying
+### 7. Weight Initialization and Tying
 The model employs a custom scaled initialization strategy to maintain stability.
 - **Residual Scaling**: The residual projections (the final linear layers in the attention and feed-forward blocks) are initialized with a standard deviation scaled by `1/sqrt(2 * n_layer)`. This prevents variance explosion deep in the network.
 - **Weight Tying**: The input token embedding layer (`tok_emb`) and the final output linear projection (`lm_head`) share the same underlying weight matrix. This saves a massive number of parameters (e.g., `vocab_size * n_embd`), acting as a regularizer and making the model more memory-efficient without sacrificing quality.

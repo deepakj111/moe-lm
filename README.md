@@ -213,6 +213,7 @@ It is important to understand what this model is and what it is not:
 - **Sparse Mixture of Experts (MoE)**: Replaces the standard dense MLP block, allowing the model to scale its parameter count efficiently.
 - **SwiGLU FeedForward**: Replaces the standard ReLU/GELU MLPs with Swish-Gated Linear Units within the MoE experts.
 - **Flash Attention**: Uses PyTorch's scaled dot product attention for highly optimized, memory-efficient exact attention.
+- **KV Caching**: Caches Key and Value states during autoregressive generation to prevent redundant computations and drastically speed up inference.
 - **Weight Tying**: Shares weights between the token embedding layer and the final output layer.
 - **Residual Scaling**: Custom initialization (`1/sqrt(2 * n_layer)`) on residual projections to prevent variance explosion.
 - **Vocabulary Padding**: Pads `tiktoken`'s `o200k_base` vocabulary to a multiple of 64.
