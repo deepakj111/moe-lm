@@ -1,7 +1,7 @@
 import streamlit as st
 import torch
 from huggingface_hub import hf_hub_download
-from safetensors.torch import load_file
+from safetensors.torch import load_model as load_safetensors_model
 from src.tiny_shakespeare_gpt.model import GPT, GPTConfig
 from src.tiny_shakespeare_gpt.tokenizer import BPETokenizer
 
@@ -30,8 +30,7 @@ def load_model():
     model_path = hf_hub_download(
         repo_id="deepakj111/tiny-shakespeare-gpt", filename="model.safetensors"
     )
-    state_dict = load_file(model_path)
-    model.load_state_dict(state_dict)
+    load_safetensors_model(model, model_path)
     model.eval()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
