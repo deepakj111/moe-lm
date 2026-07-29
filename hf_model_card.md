@@ -14,6 +14,8 @@ datasets:
 
 This is a small custom Generative Pre-trained Transformer (GPT) model trained on the Tiny Shakespeare dataset. It features a Mixture of Experts (MoE) architecture and Grouped-Query Attention (GQA).
 
+👉 **[Try the Live Streamlit App](https://deepakj111-tiny-shakespeare-gpt.streamlit.app/)**
+
 ## Model Details
 
 - **Architecture:** GPT with Mixture of Experts (MoE)
@@ -47,7 +49,7 @@ You can use this model by cloning the original repository, as it requires the cu
 
 ```python
 import torch
-from src.model import GPT, GPTConfig
+from src.tiny_shakespeare_gpt.model import GPT, GPTConfig
 
 # Load the configuration and initialize the model
 config = GPTConfig(
@@ -62,9 +64,9 @@ config = GPTConfig(
 model = GPT(config)
 
 # Load the weights from the safetensors file
-from safetensors.torch import load_file
-state_dict = load_file("model.safetensors")
-model.load_state_dict(state_dict)
+# Using load_model handles tied weights (e.g. tok_emb and lm_head) properly
+from safetensors.torch import load_model
+load_model(model, "model.safetensors")
 
 model.eval()
 model.to('cuda' if torch.cuda.is_available() else 'cpu')

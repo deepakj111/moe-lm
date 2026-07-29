@@ -2,6 +2,8 @@
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.1+-ee4c2c.svg)](https://pytorch.org/)
+[![Streamlit App](https://img.shields.io/badge/Streamlit-Live_App-FF4B4B.svg?logo=streamlit)](https://deepakj111-tiny-shakespeare-gpt.streamlit.app/)
+[![Hugging Face](https://img.shields.io/badge/Hugging_Face-Model-FFD21E.svg?logo=huggingface)](https://huggingface.co/deepakj111/tiny-shakespeare-gpt)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.100+-009688.svg)](https://fastapi.tiangolo.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
@@ -137,6 +139,15 @@ uv run generate --prompt "ROMEO:"
 ```
 
 This script loads the latest checkpoint from the `out/` directory, initializes the model and tokenizer, and samples new text. You can pass arguments like `--max_new_tokens`, `--temperature`, and `--top_k` to experiment with different output styles.
+
+## Streamlit Cloud Deployment
+
+The model is deployed interactively via Streamlit Community Cloud. It downloads the pre-trained weights directly from the Hugging Face Hub and allows you to generate text with adjustable temperature and token counts in real-time.
+
+👉 **[Try the Live Streamlit App](https://deepakj111-tiny-shakespeare-gpt.streamlit.app/)**
+
+You can also find the deployed model weights and detailed architecture specifications on our Hugging Face Model page:
+👉 **[Hugging Face Model Card: deepakj111/tiny-shakespeare-gpt](https://huggingface.co/deepakj111/tiny-shakespeare-gpt)**
 
 ## API Serving
 
