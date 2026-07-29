@@ -9,7 +9,7 @@ This document outlines the design decisions, mathematical underpinnings, and per
 ## Core Components
 
 ### 1. Tokenization and Vocabulary
-The project uses Byte-Pair Encoding (BPE) provided by OpenAI's `tiktoken` library. By default, it employs the state-of-the-art `o200k_base` vocabulary (introduced with GPT-4o). The vocabulary size is padded to a multiple of 64. 
+The project uses Byte-Pair Encoding (BPE) provided by OpenAI's `tiktoken` library. By default, it employs the state-of-the-art `o200k_base` vocabulary (introduced with GPT-4o). The vocabulary size is padded to a multiple of 64.
 - **Why**: Padding the vocabulary to a multiple of 64 ensures hardware utilization on NVIDIA GPUs (Tensor Cores), leading to faster training times without impacting model quality.
 
 ### 2. Normalization (RMSNorm)

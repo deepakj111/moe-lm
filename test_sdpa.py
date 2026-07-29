@@ -2,6 +2,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 def test_sdpa():
     device = "cuda"

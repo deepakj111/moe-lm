@@ -111,7 +111,7 @@ All hyperparameters and settings are managed in `src/tiny_shakespeare_gpt/config
 
 ## Multi-GPU Distributed Training (DDP)
 
-The training script natively supports PyTorch Distributed Data Parallel (DDP) for scaling across multiple GPUs and compute nodes. 
+The training script natively supports PyTorch Distributed Data Parallel (DDP) for scaling across multiple GPUs and compute nodes.
 
 To launch a distributed training run across all available GPUs on a single node, use `torchrun`:
 
@@ -158,7 +158,7 @@ You can also visit `http://localhost:8000/` in your browser to interact with the
 
 ## Containerization (Docker)
 
-If you want to deploy the project or test it without setting up a local Python environment, a `Dockerfile` is provided. The Docker image uses `uv` for lightning-fast dependency installation and robust caching layers. 
+If you want to deploy the project or test it without setting up a local Python environment, a `Dockerfile` is provided. The Docker image uses `uv` for lightning-fast dependency installation and robust caching layers.
 
 It is configured with a smart entrypoint: if no model checkpoint is found, the container will automatically download the dataset, train a quick model on CPU, and then launch the FastAPI server.
 
@@ -188,7 +188,7 @@ uv run pytest tests/
 
 It is important to understand what this model is and what it is not:
 
-- **It is a Base Foundational Model:** This model is trained purely on the objective of **next-token prediction** using a raw, unstructured dataset (Tiny Shakespeare). 
+- **It is a Base Foundational Model:** This model is trained purely on the objective of **next-token prediction** using a raw, unstructured dataset (Tiny Shakespeare).
 - **It is NOT Conversational:** The model has not undergone Supervised Fine-Tuning (SFT) on question-and-answer pairs, nor has it been optimized with Reinforcement Learning from Human Feedback (RLHF). Because of this, it does not act like an "assistant" or a chatbot. If you prompt it with a question, it will not necessarily answer it; instead, it will simply attempt to continue the text in the style of a Shakespearean play.
 - **It is Small and Undertrained:** Being an educational portfolio project, the model has a very low parameter count and is trained on a tiny corpus (~1MB) for a minimal number of steps. While it effectively learns the syntax, formatting, and vocabulary of Shakespeare, it does not possess deep semantic logic, factual knowledge, or long-term coherence.
 

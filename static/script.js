@@ -7,7 +7,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const topKInput = document.getElementById('top-k');
     const topKVal = document.getElementById('top-k-val');
     const seedInput = document.getElementById('seed');
-    
+
     const outputBox = document.getElementById('output-box');
     const generateForm = document.getElementById('generate-form');
     const promptInput = document.getElementById('prompt-input');
@@ -90,7 +90,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
                 buffer += decoder.decode(value, { stream: true });
                 const lines = buffer.split('\n');
-                
+
                 // Keep the last partial line in the buffer
                 buffer = lines.pop();
 

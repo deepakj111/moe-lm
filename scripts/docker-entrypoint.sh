@@ -6,16 +6,16 @@ if [ ! -f "out/model.safetensors" ]; then
     echo "=========================================================="
     echo "Checkpoint not found. Running quick training pipeline..."
     echo "=========================================================="
-    
+
     echo "-> Downloading dataset..."
     uv run python scripts/download_dataset.py
-    
+
     echo "-> Preparing dataset..."
     uv run python scripts/prepare_data.py
-    
+
     echo "-> Training model (This might take a few minutes on CPU)..."
     uv run python scripts/train.py
-    
+
     echo "=========================================================="
     echo "Training Complete! Proceeding to launch server..."
     echo "=========================================================="

@@ -37,4 +37,5 @@ dev = [
     "pytest>=9.1.1",
     "ruff",
     "mypy",
+    "pre-commit>=4.6.1",
 ]
