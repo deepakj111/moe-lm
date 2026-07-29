@@ -1,7 +1,7 @@
 import torch
 import torch.nn.functional as F
 
-device = 'cuda'
+device = "cuda"
 q = torch.randn(1, 1, 1, 64, device=device, dtype=torch.bfloat16)
 k = torch.randn(1, 1, 10, 64, device=device, dtype=torch.float32)
 v = torch.randn(1, 1, 10, 64, device=device, dtype=torch.float32)
@@ -12,4 +12,3 @@ try:
     print("Success")
 except Exception as e:
     print("Failed:", repr(e))
-
