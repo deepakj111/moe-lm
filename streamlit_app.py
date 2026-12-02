@@ -1,3 +1,6 @@
+from contextlib import nullcontext
+from pathlib import Path
+
 import streamlit as st
 import torch
 from huggingface_hub import hf_hub_download
@@ -5,6 +8,7 @@ from safetensors.torch import load_model as load_safetensors_model
 
 from moe_lm.model import GPT, GPTConfig
 from moe_lm.tokenizer import BPETokenizer
+from moe_lm.utils import get_project_root, load_checkpoint
 
 st.set_page_config(page_title="MoE-LM", page_icon="⚡")
 
@@ -16,28 +20,34 @@ st.markdown(
 
 @st.cache_resource
 def load_model():
-    config = GPTConfig(
-        block_size=256,
-        vocab_size=50304,
-        n_layer=4,
-        n_head=4,
-        n_kv_head=2,
-        n_embd=256,
-        n_experts=8,
-        num_experts_per_tok=2,
-    )
-    model = GPT(config)
-
-    model_path = hf_hub_download(
-        repo_id="deepakj111/moe-lm", filename="model.safetensors"
-    )
-    load_safetensors_model(model, model_path)
-    model.eval()
-
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model.to(device)
+    local_out_dir = Path(get_project_root()) / "out"
+    if (local_out_dir / "model.safetensors").exists() and (
+        local_out_dir / "ckpt_meta.pt"
+    ).exists():
+        model, meta = load_checkpoint(device, local_out_dir)
+        encoding_name = meta.get("encoding_name", "gpt2")
+    else:
+        config = GPTConfig(
+            block_size=256,
+            vocab_size=50304,
+            n_layer=4,
+            n_head=4,
+            n_kv_head=2,
+            n_embd=256,
+            n_experts=8,
+            num_experts_per_tok=2,
+        )
+        model = GPT(config)
+        model_path = hf_hub_download(
+            repo_id="deepakj111/moe-lm", filename="model.safetensors"
+        )
+        load_safetensors_model(model, model_path)
+        model.to(device)
+        encoding_name = "gpt2"
 
-    tokenizer = BPETokenizer("gpt2")
+    model.eval()
+    tokenizer = BPETokenizer(encoding_name)
     return model, tokenizer, device
 
 
@@ -59,13 +69,24 @@ if st.button("Generate", type="primary"):
             tokenizer.encode(prompt_text), dtype=torch.long, device=device
         ).unsqueeze(0)
 
-        with torch.no_grad():
-            out_idx = model.generate(
-                idx,
-                max_new_tokens=int(max_new_tokens),
-                temperature=temperature,
-                top_k=int(top_k) if top_k > 0 else None,
+        ctx = (
+            torch.autocast(
+                device_type="cuda",
+                dtype=torch.bfloat16
+                if torch.cuda.is_bf16_supported()
+                else torch.float16,
             )
+            if device == "cuda"
+            else nullcontext()
+        )
+        with torch.no_grad():
+            with ctx:
+                out_idx = model.generate(
+                    idx,
+                    max_new_tokens=int(max_new_tokens),
+                    temperature=temperature,
+                    top_k=int(top_k) if top_k > 0 else None,
+                )
 
         generated_text = tokenizer.decode(out_idx[0].tolist())
         st.subheader("Output")

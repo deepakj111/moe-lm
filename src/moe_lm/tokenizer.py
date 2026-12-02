@@ -16,7 +16,7 @@ class BPETokenizer:
         return ((self.vocab_size + multiple - 1) // multiple) * multiple
 
     def encode(self, text: str) -> list[int]:
-        return self.encoding.encode(text)
+        return self.encoding.encode(text, disallowed_special=())
 
     def decode(self, tokens: list[int]) -> str:
         return self.encoding.decode(tokens)

@@ -26,6 +26,23 @@ class GPTConfig:
     aux_loss_coef: float = 0.01
 
     def __post_init__(self) -> None:
+        for name in (
+            "block_size",
+            "vocab_size",
+            "n_layer",
+            "n_head",
+            "n_kv_head",
+            "n_embd",
+            "n_experts",
+        ):
+            if getattr(self, name) <= 0:
+                raise ValueError(f"{name} ({getattr(self, name)}) must be positive")
+        if not (0.0 <= self.dropout < 1.0):
+            raise ValueError(f"dropout ({self.dropout}) must be in [0.0, 1.0)")
+        if self.aux_loss_coef < 0.0:
+            raise ValueError(
+                f"aux_loss_coef ({self.aux_loss_coef}) must be non-negative"
+            )
         if self.n_embd % self.n_head != 0:
             raise ValueError(
                 f"n_embd ({self.n_embd}) must be divisible by n_head ({self.n_head})"
@@ -124,6 +141,13 @@ class SparseMoE(nn.Module):
         for i, expert in enumerate(self.experts):
             token_idx, top_k_idx = torch.where(selected_experts_flat == i)
             if token_idx.numel() == 0:
+                if self.training:
+                    # Keep unused expert parameters in the autograd graph for DDP reducer sync.
+                    zero_dep = sum(
+                        (p.sum() for p in expert.parameters()),
+                        torch.zeros((), device=out.device, dtype=torch.float32),
+                    )
+                    out = out + (0.0 * zero_dep).to(out.dtype)
                 continue
 
             expert_out = expert(x_flat[token_idx])
@@ -186,6 +210,8 @@ class CausalSelfAttention(nn.Module):
         kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         B, T, C = x.shape
+        if start_pos > 0 and kv_cache is None:
+            raise ValueError("kv_cache must be provided when start_pos > 0")
 
         xq = self.wq(x).view(B, T, self.n_head, self.head_dim)
         xk = self.wk(x).view(B, T, self.n_kv_head, self.head_dim)
@@ -403,7 +429,7 @@ class GPT(nn.Module):
         top_k: int | None,
         generator: torch.Generator | None,
     ) -> torch.Tensor:
-        last_logits = logits[:, -1, :]
+        last_logits = logits[:, -1, :].float()
         if temperature <= 0.0:
             return torch.argmax(last_logits, dim=-1, keepdim=True)
 
@@ -424,6 +450,8 @@ class GPT(nn.Module):
         generator: torch.Generator | None = None,
     ) -> Iterator[torch.Tensor]:
         """Yield one newly sampled (B, 1) token tensor per step using KV caching."""
+        if idx.size(1) == 0:
+            raise ValueError("Prompt must contain at least one token.")
         if max_new_tokens <= 0:
             return
 

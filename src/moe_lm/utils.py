@@ -85,7 +85,7 @@ def load_checkpoint(device: str, model_dir: Path) -> tuple[GPT, dict[str, Any]]:
         )
 
     torch.serialization.add_safe_globals([GPTConfig])
-    meta = torch.load(meta_ckpt_path, map_location=device, weights_only=True)
+    meta = torch.load(meta_ckpt_path, map_location="cpu", weights_only=True)
 
     config = meta["config"]
     model = GPT(config)

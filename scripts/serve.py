@@ -15,7 +15,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import torch
 
@@ -99,7 +99,8 @@ class InferenceEngine:
         temperature: float,
         top_k: int,
         seed: int,
-        q: queue.Queue[str | None],
+        q: queue.Queue[tuple[str, str] | None],
+        cancel_event: threading.Event | None = None,
     ) -> None:
         try:
             x, generator = self._prepare_inputs(prompt, seed)
@@ -112,9 +113,14 @@ class InferenceEngine:
                         top_k=top_k if top_k > 0 else None,
                         generator=generator,
                     ):
-                        q.put(self.tokenizer.decode(token_tensor[0].tolist()))
+                        if cancel_event is not None and cancel_event.is_set():
+                            break
+                        q.put(
+                            ("token", self.tokenizer.decode(token_tensor[0].tolist()))
+                        )
         except Exception as e:
             logger.error(f"Error during stream generation: {e}")
+            q.put(("error", str(e)))
         finally:
             q.put(None)
 
@@ -147,9 +153,9 @@ app.mount("/static", StaticFiles(directory=static_dir), name="static")
 
 class GenerateRequest(BaseModel):
     prompt: str = "Title: "
-    max_new_tokens: int = 256
-    temperature: float = 0.8
-    top_k: int = 50
+    max_new_tokens: int = Field(default=256, ge=1, le=1024)
+    temperature: float = Field(default=0.8, ge=0.0, le=5.0)
+    top_k: int = Field(default=50, ge=0)
     stream: bool = False
     seed: int = 1337
 
@@ -173,7 +179,8 @@ def get_semaphore(request: Request) -> asyncio.Semaphore:
 async def generate_stream(
     request: GenerateRequest, engine: InferenceEngine
 ) -> AsyncGenerator[str, None]:
-    q: queue.Queue[str | None] = queue.Queue()
+    q: queue.Queue[tuple[str, str] | None] = queue.Queue()
+    cancel_event = threading.Event()
     thread = threading.Thread(
         target=engine.generate_stream_worker,
         args=(
@@ -183,18 +190,26 @@ async def generate_stream(
             request.top_k,
             request.seed,
             q,
+            cancel_event,
         ),
         daemon=True,
     )
     thread.start()
 
-    while True:
-        token = await asyncio.to_thread(q.get)
-        if token is None:
-            break
-        yield f"data: {json.dumps({'text': token})}\n\n"
+    try:
+        while True:
+            item = await asyncio.to_thread(q.get)
+            if item is None:
+                break
+            kind, payload = item
+            if kind == "error":
+                yield f"data: {json.dumps({'error': payload})}\n\n"
+                break
+            yield f"data: {json.dumps({'text': payload})}\n\n"
 
-    yield "data: [DONE]\n\n"
+        yield "data: [DONE]\n\n"
+    finally:
+        cancel_event.set()
 
 
 @app.get("/")

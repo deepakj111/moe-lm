@@ -1,6 +1,9 @@
 """Unit tests for MoE-LM architecture components and KV-cached inference."""
 
+from pathlib import Path
+
 import pytest
+import safetensors.torch
 import torch
 
 from moe_lm.model import (
@@ -14,6 +17,7 @@ from moe_lm.model import (
     apply_rotary_emb,
     precompute_freqs_cis,
 )
+from moe_lm.utils import load_checkpoint
 
 
 def test_gpt_config_validation():
@@ -27,6 +31,15 @@ def test_gpt_config_validation():
 
     with pytest.raises(ValueError, match="num_experts_per_tok"):
         GPTConfig(n_experts=4, num_experts_per_tok=5)
+
+    with pytest.raises(ValueError, match="must be positive"):
+        GPTConfig(block_size=0)
+
+    with pytest.raises(ValueError, match="dropout"):
+        GPTConfig(dropout=1.0)
+
+    with pytest.raises(ValueError, match="aux_loss_coef"):
+        GPTConfig(aux_loss_coef=-0.1)
 
 
 def test_rmsnorm():
@@ -66,6 +79,22 @@ def test_sparse_moe_aux_loss_and_grad():
     assert x.grad is not None
 
 
+def test_sparse_moe_unused_experts_receive_zero_grad():
+    torch.manual_seed(0)
+    config = GPTConfig(
+        n_embd=32, n_head=2, n_kv_head=1, n_experts=8, num_experts_per_tok=1
+    )
+    moe = SparseMoE(config)
+    moe.train()
+    # Single token selects 1 of 8 experts; the remaining 7 must still get zero grads for DDP.
+    x = torch.randn(1, 1, config.n_embd, requires_grad=True)
+    out, aux_loss = moe(x)
+    (out.sum() + aux_loss).backward()
+    for expert in moe.experts:
+        for param in expert.parameters():
+            assert param.grad is not None
+
+
 def test_rope():
     dim = 64
     seq_len = 64
@@ -102,6 +131,9 @@ def test_causal_self_attention_and_chunked_kv_cache():
     chunked_out = torch.cat([out_p1, out_p2], dim=1)
 
     assert torch.allclose(full_out, chunked_out, atol=1e-5)
+
+    with pytest.raises(ValueError, match="kv_cache must be provided"):
+        attn(x[:, :2], freqs_cis[:2], start_pos=2, kv_cache=None)
 
 
 def test_block():
@@ -183,6 +215,33 @@ def test_kv_cache_generation_parity():
         uncached_logits[:, -1, :].argmax(dim=-1),
         model.generate(out_batch[:, :-1], max_new_tokens=1, temperature=0.0)[:, -1],
     )
+
+    with pytest.raises(ValueError, match="at least one token"):
+        model.generate(torch.empty((1, 0), dtype=torch.long), max_new_tokens=1)
+
+
+def test_checkpoint_roundtrip_preserves_weight_tying(tmp_path: Path):
+    config = GPTConfig(
+        vocab_size=128,
+        block_size=32,
+        n_embd=64,
+        n_layer=2,
+        n_head=4,
+        n_kv_head=2,
+        n_experts=4,
+        num_experts_per_tok=2,
+    )
+    model = GPT(config)
+    safetensors.torch.save_model(model, str(tmp_path / "model.safetensors"))
+    torch.save(
+        {"config": config, "iter_num": 10, "encoding_name": "gpt2"},
+        tmp_path / "ckpt_meta.pt",
+    )
+
+    loaded, meta = load_checkpoint("cpu", tmp_path)
+    assert loaded.tok_emb.weight is loaded.lm_head.weight
+    assert torch.equal(loaded.tok_emb.weight, model.tok_emb.weight)
+    assert meta["iter_num"] == 10
 
 
 def test_configure_optimizers():

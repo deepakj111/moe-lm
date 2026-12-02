@@ -87,6 +87,11 @@ def main() -> None:
             if args.max_papers > 0 and len(documents) >= args.max_papers:
                 break
 
+    if not documents:
+        raise RuntimeError(
+            f"No valid papers extracted from {args.dataset}/{args.csv_filename}."
+        )
+
     output_file.write_text("\n\n".join(documents) + "\n", encoding="utf-8")
     size_mb = output_file.stat().st_size / (1024 * 1024)
     logger.info(f"Wrote {len(documents):,} papers ({size_mb:.2f} MiB) to {output_file}")

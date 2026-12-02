@@ -131,6 +131,16 @@ def get_lr(it: int, train_config: TrainConfig) -> float:
 
 def main() -> None:
     train_config = parse_args_into_config(TrainConfig())
+    if train_config.max_iters <= 0:
+        raise ValueError(f"max_iters ({train_config.max_iters}) must be positive")
+    if train_config.eval_interval <= 0:
+        raise ValueError(
+            f"eval_interval ({train_config.eval_interval}) must be positive"
+        )
+    if train_config.gradient_accumulation_steps <= 0:
+        raise ValueError(
+            f"gradient_accumulation_steps ({train_config.gradient_accumulation_steps}) must be positive"
+        )
 
     ddp_info = setup_ddp()
     ddp: bool = ddp_info["ddp"]
@@ -139,14 +149,6 @@ def main() -> None:
     ddp_rank: int = ddp_info["ddp_rank"]
     ddp_local_rank: int = ddp_info["ddp_local_rank"]
     ddp_world_size: int = ddp_info["ddp_world_size"]
-
-    wandb_run = None
-    if master_process and train_config.wandb_log:
-        import wandb
-
-        wandb_run = wandb.init(
-            project=train_config.wandb_project, config=train_config.__dict__
-        )
 
     torch.set_float32_matmul_precision("high")
 
@@ -179,6 +181,14 @@ def main() -> None:
         if ddp:
             destroy_process_group()
         return
+
+    wandb_run = None
+    if master_process and train_config.wandb_log:
+        import wandb
+
+        wandb_run = wandb.init(
+            project=train_config.wandb_project, config=train_config.__dict__
+        )
 
     train_dataset = MemmapTokenDataset(str(train_data_path), train_config.block_size)
     val_dataset = MemmapTokenDataset(str(val_data_path), train_config.block_size)
@@ -268,7 +278,8 @@ def main() -> None:
             )
         safetensors.torch.load_model(raw_model, str(model_ckpt_path))
         torch.serialization.add_safe_globals([GPTConfig])
-        meta = torch.load(meta_ckpt_path, map_location=device, weights_only=True)
+        # Keep metadata (including CPU/CUDA RNG state ByteTensors) on CPU.
+        meta = torch.load(meta_ckpt_path, map_location="cpu", weights_only=True)
         optimizer.load_state_dict(meta["optimizer"])
         if "scaler" in meta and scaler.is_enabled():
             scaler.load_state_dict(meta["scaler"])
@@ -280,6 +291,10 @@ def main() -> None:
             torch.cuda.set_rng_state(meta["cuda_rng_state"])
         if master_process:
             logger.info(f"Resumed from step {start_step - 1}")
+    elif train_config.resume and master_process:
+        logger.warning(
+            f"--resume set, but checkpoint files were not found in {out_dir}; starting from scratch."
+        )
 
     for step in range(start_step, train_config.max_iters):
         lr = get_lr(step, train_config)
@@ -391,6 +406,7 @@ def main() -> None:
         elapsed = time.time() - start_time
         logger.info(f"Training finished in {elapsed:.1f}s.")
 
+        plt.switch_backend("Agg")
         plt.figure(figsize=(10, 6))
         plt.plot(history_iters, history_train_loss, label="Train Loss")
         plt.plot(history_iters, history_val_loss, label="Val Loss")

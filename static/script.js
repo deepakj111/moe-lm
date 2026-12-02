@@ -46,7 +46,8 @@ document.addEventListener('DOMContentLoaded', () => {
         const temperature = parseFloat(temperatureInput.value);
         const maxTokens = parseInt(maxTokensInput.value, 10);
         const topK = parseInt(topKInput.value, 10);
-        const seed = parseInt(seedInput.value, 10);
+        const parsedSeed = parseInt(seedInput.value, 10);
+        const seed = Number.isNaN(parsedSeed) ? 1337 : parsedSeed;
 
         // Update UI state
         outputBox.innerHTML = '';
@@ -102,13 +103,20 @@ document.addEventListener('DOMContentLoaded', () => {
                         }
                         try {
                             const data = JSON.parse(dataStr);
+                            if (data.error) {
+                                throw new Error(data.error);
+                            }
                             if (data.text) {
                                 outputBox.textContent += data.text;
                                 // Auto scroll to bottom
                                 outputBox.scrollTop = outputBox.scrollHeight;
                             }
                         } catch (err) {
-                            console.error('Error parsing SSE data:', err, dataStr);
+                            if (err instanceof SyntaxError) {
+                                console.error('Error parsing SSE data:', err, dataStr);
+                            } else {
+                                throw err;
+                            }
                         }
                     }
                 }

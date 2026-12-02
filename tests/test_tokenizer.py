@@ -20,3 +20,10 @@ def test_bpe_tokenizer_cl100k():
 
     text = "Testing cl100k_base roundtrip."
     assert tokenizer.decode(tokenizer.encode(text)) == text
+
+
+def test_bpe_tokenizer_allows_special_token_literals():
+    tokenizer = BPETokenizer("gpt2")
+    text = "Paper mentioning <|endoftext|> as plain text."
+    tokens = tokenizer.encode(text)
+    assert tokenizer.decode(tokens) == text
