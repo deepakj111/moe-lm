@@ -14,6 +14,8 @@ datasets:
 
 A decoder-only Sparse Mixture-of-Experts (MoE) language model trained from scratch on machine learning arXiv paper titles and abstracts (`CShorten/ML-ArXiv-Papers`).
 
+Source code and training scripts: [github.com/deepakj111/moe-lm](https://github.com/deepakj111/moe-lm)
+
 ## Architecture
 
 - **Decoder**: 4 Transformer layers, `n_embd=256`, `block_size=256`
@@ -35,6 +37,8 @@ A decoder-only Sparse Mixture-of-Experts (MoE) language model trained from scrat
 ![Loss Curve](./loss_curve.png)
 
 ## Usage
+
+Install `moe-lm` from [github.com/deepakj111/moe-lm](https://github.com/deepakj111/moe-lm), then load the weights with `safetensors`:
 
 ```python
 import torch
