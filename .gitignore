@@ -21,5 +21,4 @@ venv.bak/
 .ipynb_checkpoints
 
 # Data
-data/*.txt
-data/*.bin
+data/
