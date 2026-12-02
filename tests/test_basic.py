@@ -1,5 +1,5 @@
-import tiny_shakespeare_gpt
+import moe_lm
 
 
 def test_version():
-    assert tiny_shakespeare_gpt.__version__ == "0.1.0"
+    assert moe_lm.__version__ == "0.1.0"

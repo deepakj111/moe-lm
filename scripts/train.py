@@ -1,34 +1,31 @@
-"""
-Training script for the GPT model.
-Supports multi-GPU Distributed Data Parallel (DDP) training, gradient accumulation,
-mixed-precision (bfloat16/float16) training, and checkpoint resumability.
-"""
+"""DDP-enabled training loop for MoE-LM with mixed precision and checkpoint resumability."""
 
-import time
-import math
 import argparse
-import dataclasses
 from contextlib import nullcontext
-import torch
-import wandb
-import matplotlib.pyplot as plt
-from torch.utils.data import DataLoader
-from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.distributed import destroy_process_group
-from torch.utils.data.distributed import DistributedSampler
-import safetensors.torch
+import dataclasses
+import math
+import time
+from typing import Any
 
-from tiny_shakespeare_gpt.model import GPT, GPTConfig
-from tiny_shakespeare_gpt.dataset import MemmapTokenDataset
-from tiny_shakespeare_gpt.config import TrainConfig
-from tiny_shakespeare_gpt.tokenizer import BPETokenizer
-from tiny_shakespeare_gpt.utils import get_project_root, setup_logging, setup_ddp
+import matplotlib.pyplot as plt
+import safetensors.torch
+import torch
+from torch.distributed import destroy_process_group
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader
+from torch.utils.data.distributed import DistributedSampler
+
+from moe_lm.config import TrainConfig
+from moe_lm.dataset import MemmapTokenDataset
+from moe_lm.model import GPT, GPTConfig
+from moe_lm.tokenizer import BPETokenizer
+from moe_lm.utils import get_project_root, setup_ddp, setup_logging
 
 logger = setup_logging(__name__)
 
 
 def parse_args_into_config(config: TrainConfig) -> TrainConfig:
-    parser = argparse.ArgumentParser(description="Train GPT model")
+    parser = argparse.ArgumentParser(description="Train MoE-LM")
 
     for field in dataclasses.fields(config):
         arg_name = f"--{field.name}"
@@ -49,20 +46,25 @@ def parse_args_into_config(config: TrainConfig) -> TrainConfig:
         else:
             parser.add_argument(
                 arg_name,
-                type=field.type,
+                type=field.type,  # type: ignore[arg-type]
                 default=field.default,
                 help=f"{field.name} (default: {field.default})",
             )
 
     args = parser.parse_args()
-
     for field in dataclasses.fields(config):
         setattr(config, field.name, getattr(args, field.name))
 
     return config
 
 
-def get_batch(loader_iter, loader, ddp, sampler, epoch):
+def get_batch(
+    loader_iter: Any,
+    loader: DataLoader[tuple[torch.Tensor, torch.Tensor]],
+    ddp: bool,
+    sampler: DistributedSampler[tuple[torch.Tensor, torch.Tensor]] | None,
+    epoch: int,
+) -> tuple[torch.Tensor, torch.Tensor, Any, int]:
     try:
         x, y = next(loader_iter)
     except StopIteration:
@@ -76,29 +78,27 @@ def get_batch(loader_iter, loader, ddp, sampler, epoch):
 
 @torch.no_grad()
 def estimate_loss(
-    model,
-    train_loader,
-    val_loader,
-    eval_iters,
-    device,
-    ctx,
-    ddp,
-    train_sampler,
-    val_sampler,
-):
-    out = {}
+    model: GPT,
+    train_loader: DataLoader[tuple[torch.Tensor, torch.Tensor]],
+    val_loader: DataLoader[tuple[torch.Tensor, torch.Tensor]],
+    eval_iters: int,
+    device: str,
+    ctx: Any,
+    ddp: bool,
+    train_sampler: DistributedSampler[tuple[torch.Tensor, torch.Tensor]] | None,
+    val_sampler: DistributedSampler[tuple[torch.Tensor, torch.Tensor]] | None,
+) -> dict[str, float]:
+    out: dict[str, float] = {}
     model.eval()
 
-    # Temporary epoch counters for evaluation loaders to prevent breaking training epoch
-    train_eval_epoch = 0
-    val_eval_epoch = 0
-
-    for split, loader, sampler, epoch in [
-        ("train", train_loader, train_sampler, train_eval_epoch),
-        ("val", val_loader, val_sampler, val_eval_epoch),
+    for split, loader, sampler in [
+        ("train", train_loader, train_sampler),
+        ("val", val_loader, val_sampler),
     ]:
+        epoch = 0
         loader_iter = iter(loader)
         losses = torch.zeros(eval_iters)
+        aux_losses = torch.zeros(eval_iters)
         for k in range(eval_iters):
             x, y, loader_iter, epoch = get_batch(
                 loader_iter, loader, ddp, sampler, epoch
@@ -106,44 +106,48 @@ def estimate_loss(
             x, y = x.to(device), y.to(device)
             with ctx:
                 _, loss, _ = model(x, targets=y)
+            assert loss is not None
             losses[k] = loss.item()
+            aux_losses[k] = model.last_aux_loss or 0.0
         out[split] = losses.mean().item()
+        out[f"{split}_aux"] = aux_losses.mean().item()
     model.train()
     return out
 
 
-def get_lr(it, train_config):
+def get_lr(it: int, train_config: TrainConfig) -> float:
     if it < train_config.warmup_iters:
         return train_config.learning_rate * it / max(1, train_config.warmup_iters)
     if it > train_config.max_iters:
         return train_config.min_lr
-    decay_ratio = (it - train_config.warmup_iters) / (
-        train_config.max_iters - train_config.warmup_iters
+    decay_ratio = (it - train_config.warmup_iters) / max(
+        1, train_config.max_iters - train_config.warmup_iters
     )
-    assert 0 <= decay_ratio <= 1
     coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
     return train_config.min_lr + coeff * (
         train_config.learning_rate - train_config.min_lr
     )
 
 
-def main():
-    train_config = TrainConfig()
-    train_config = parse_args_into_config(train_config)
+def main() -> None:
+    train_config = parse_args_into_config(TrainConfig())
 
-    # DDP Setup
     ddp_info = setup_ddp()
-    ddp = ddp_info["ddp"]
-    device = ddp_info["device"]
-    master_process = ddp_info["master_process"]
-    ddp_rank = ddp_info["ddp_rank"]
-    ddp_local_rank = ddp_info["ddp_local_rank"]
-    ddp_world_size = ddp_info["ddp_world_size"]
+    ddp: bool = ddp_info["ddp"]
+    device: str = ddp_info["device"]
+    master_process: bool = ddp_info["master_process"]
+    ddp_rank: int = ddp_info["ddp_rank"]
+    ddp_local_rank: int = ddp_info["ddp_local_rank"]
+    ddp_world_size: int = ddp_info["ddp_world_size"]
 
+    wandb_run = None
     if master_process and train_config.wandb_log:
-        wandb.init(project=train_config.wandb_project, config=train_config.__dict__)
+        import wandb
 
-    # Performance settings
+        wandb_run = wandb.init(
+            project=train_config.wandb_project, config=train_config.__dict__
+        )
+
     torch.set_float32_matmul_precision("high")
 
     if device.startswith("cuda"):
@@ -156,7 +160,7 @@ def main():
         "bfloat16": torch.bfloat16,
         "float16": torch.float16,
     }[dtype]
-    ctx = (
+    ctx: Any = (
         nullcontext()
         if device == "cpu"
         else torch.autocast(device_type=device.split(":")[0], dtype=ptdtype)
@@ -165,22 +169,23 @@ def main():
     if master_process:
         logger.info(f"Using device: {device}, dtype: {dtype}, DDP: {ddp}")
 
-    # Dataset
     data_dir = get_project_root() / "data"
     train_data_path = data_dir / "train.bin"
     val_data_path = data_dir / "val.bin"
 
     if not train_data_path.exists() or not val_data_path.exists():
         if master_process:
-            logger.error("Data not found. Please run scripts/prepare_data.py first.")
+            logger.error("Data not found. Run scripts/prepare_data.py first.")
         if ddp:
             destroy_process_group()
         return
 
     train_dataset = MemmapTokenDataset(str(train_data_path), train_config.block_size)
     val_dataset = MemmapTokenDataset(str(val_data_path), train_config.block_size)
-    tokenizer = BPETokenizer()
+    tokenizer = BPETokenizer(train_config.encoding_name)
 
+    train_sampler: DistributedSampler[tuple[torch.Tensor, torch.Tensor]] | None = None
+    val_sampler: DistributedSampler[tuple[torch.Tensor, torch.Tensor]] | None = None
     if ddp:
         train_sampler = DistributedSampler(
             train_dataset, num_replicas=ddp_world_size, rank=ddp_rank, shuffle=True
@@ -188,9 +193,6 @@ def main():
         val_sampler = DistributedSampler(
             val_dataset, num_replicas=ddp_world_size, rank=ddp_rank, shuffle=False
         )
-    else:
-        train_sampler = None
-        val_sampler = None
 
     train_loader = DataLoader(
         train_dataset,
@@ -207,9 +209,9 @@ def main():
         pin_memory=False,
     )
 
-    # Model
     model_config = GPTConfig(
         block_size=train_config.block_size,
+        vocab_size=tokenizer.padded_vocab_size(),
         n_layer=train_config.n_layer,
         n_head=train_config.n_head,
         n_kv_head=train_config.n_kv_head,
@@ -217,14 +219,9 @@ def main():
         dropout=train_config.dropout,
         n_experts=train_config.n_experts,
         num_experts_per_tok=train_config.num_experts_per_tok,
+        aux_loss_coef=train_config.aux_loss_coef,
     )
-    model = GPT(model_config)
-    model.to(device)
-
-    if device.startswith("cuda"):
-        if master_process:
-            logger.info("Compiling model... (Skipped for stability)")
-        # model = torch.compile(model)
+    model: torch.nn.Module = GPT(model_config).to(device)
 
     if ddp:
         if device == "cpu":
@@ -232,25 +229,27 @@ def main():
         else:
             model = DDP(model, device_ids=[ddp_local_rank % torch.cuda.device_count()])
 
-    raw_model = model.module if ddp else model
+    raw_model: GPT = model.module if isinstance(model, DDP) else model  # type: ignore[assignment]
 
-    # Optimizer
     optimizer = raw_model.configure_optimizers(
         weight_decay=train_config.weight_decay,
         learning_rate=train_config.learning_rate,
         betas=(0.9, 0.95),
         device_type=device.split(":")[0],
     )
+    scaler = torch.amp.GradScaler("cuda", enabled=(dtype == "float16"))
 
     if master_process:
+        total_params, active_params = raw_model.count_parameters()
+        logger.info(
+            f"Parameters: {total_params:,} total, {active_params:,} active per token"
+        )
         start_time = time.time()
-        history_iters = []
-        history_train_loss = []
-        history_val_loss = []
-        history_lr = []
-        sample_outputs = []
+        history_iters: list[int] = []
+        history_train_loss: list[float] = []
+        history_val_loss: list[float] = []
+        sample_outputs: list[tuple[int, str]] = []
 
-    # Training loop
     train_iter = iter(train_loader)
     best_val_loss = float("inf")
     start_step = 0
@@ -267,15 +266,12 @@ def main():
             logger.info(
                 f"Resuming from checkpoint {model_ckpt_path} and {meta_ckpt_path}"
             )
-
-        # Load model weights via safetensors
         safetensors.torch.load_model(raw_model, str(model_ckpt_path))
-
-        # Load metadata and optimizer state via standard PyTorch
         torch.serialization.add_safe_globals([GPTConfig])
         meta = torch.load(meta_ckpt_path, map_location=device, weights_only=True)
-
         optimizer.load_state_dict(meta["optimizer"])
+        if "scaler" in meta and scaler.is_enabled():
+            scaler.load_state_dict(meta["scaler"])
         start_step = meta["iter_num"] + 1
         best_val_loss = meta.get("best_val_loss", best_val_loss)
         if "rng_state" in meta:
@@ -286,12 +282,10 @@ def main():
             logger.info(f"Resumed from step {start_step - 1}")
 
     for step in range(start_step, train_config.max_iters):
-        # Update learning rate
         lr = get_lr(step, train_config)
         for param_group in optimizer.param_groups:
             param_group["lr"] = lr
 
-        # Evaluation phase
         if step % train_config.eval_interval == 0 or step == train_config.max_iters - 1:
             losses = estimate_loss(
                 raw_model,
@@ -306,77 +300,62 @@ def main():
             )
             if master_process:
                 logger.info(
-                    f"Step {step}: Train loss {losses['train']:.4f}, Val loss {losses['val']:.4f}, LR: {lr:.4e}"
+                    f"Step {step}: train {losses['train']:.4f} (aux {losses['train_aux']:.3f}), "
+                    f"val {losses['val']:.4f} (aux {losses['val_aux']:.3f}), lr {lr:.4e}"
                 )
                 history_iters.append(step)
                 history_train_loss.append(losses["train"])
                 history_val_loss.append(losses["val"])
-                history_lr.append(lr)
 
-                # Generate sample (use uncompiled model to avoid recompilation OOMs on every token)
-                model_for_eval = (
-                    raw_model._orig_mod
-                    if hasattr(raw_model, "_orig_mod")
-                    else raw_model
-                )
-                model_for_eval.eval()
+                raw_model.eval()
                 start_ids = tokenizer.encode(train_config.eval_generate_prompt)
                 x_gen = torch.tensor(start_ids, dtype=torch.long, device=device)[
                     None, ...
                 ]
                 with torch.no_grad():
                     with ctx:
-                        y_gen = model_for_eval.generate(
+                        y_gen = raw_model.generate(
                             x_gen,
                             train_config.eval_generate_tokens,
                             temperature=0.8,
                             top_k=200,
                         )
                 sample_text = tokenizer.decode(y_gen[0].tolist())
-                logger.info(f"Sample Generation:\n{sample_text}\n{'-' * 30}")
+                logger.info(f"Sample:\n{sample_text}\n{'-' * 40}")
                 sample_outputs.append((step, sample_text))
-                model_for_eval.train()
+                raw_model.train()
 
-                if train_config.wandb_log:
-                    wandb.log(
+                if wandb_run is not None:
+                    wandb_run.log(
                         {
                             "iter": step,
                             "train/loss": losses["train"],
+                            "train/aux_loss": losses["train_aux"],
                             "val/loss": losses["val"],
+                            "val/aux_loss": losses["val_aux"],
                             "lr": lr,
-                            "sample": wandb.Html(f"<pre>{sample_text}</pre>"),
                         }
                     )
 
                 if losses["val"] < best_val_loss:
                     best_val_loss = losses["val"]
-                    model_ckpt_path = out_dir / "model.safetensors"
-                    meta_ckpt_path = out_dir / "ckpt_meta.pt"
-
-                    # Save model weights via safetensors
-                    model_to_save = (
-                        raw_model._orig_mod
-                        if hasattr(raw_model, "_orig_mod")
-                        else raw_model
-                    )
-                    safetensors.torch.save_model(model_to_save, str(model_ckpt_path))
-
-                    # Save training state via torch.save
+                    safetensors.torch.save_model(raw_model, str(model_ckpt_path))
                     meta = {
                         "optimizer": optimizer.state_dict(),
+                        "scaler": scaler.state_dict(),
                         "config": model_config,
                         "iter_num": step,
                         "best_val_loss": best_val_loss,
+                        "encoding_name": train_config.encoding_name,
                         "rng_state": torch.get_rng_state(),
                     }
                     if device.startswith("cuda"):
                         meta["cuda_rng_state"] = torch.cuda.get_rng_state()
                     torch.save(meta, str(meta_ckpt_path))
                     logger.info(
-                        f"Saved new best model with val loss {best_val_loss:.4f} to {model_ckpt_path}"
+                        f"Saved best checkpoint (val {best_val_loss:.4f}) to {model_ckpt_path}"
                     )
 
-        # Training phase with gradient accumulation
         optimizer.zero_grad(set_to_none=True)
 
         for micro_step in range(train_config.gradient_accumulation_steps):
@@ -385,49 +364,45 @@ def main():
             )
             x, y = x.to(device), y.to(device)
 
-            # Use no_sync to avoid syncing gradients on all but the last micro_step
             is_last_micro_step = (
                 micro_step == train_config.gradient_accumulation_steps - 1
             )
             ctx_sync = (
-                model.no_sync() if ddp and not is_last_micro_step else nullcontext()
+                model.no_sync()  # type: ignore[operator]
+                if isinstance(model, DDP) and not is_last_micro_step
+                else nullcontext()
             )
 
             with ctx_sync:
                 with ctx:
-                    logits, loss, _ = model(x, targets=y)
+                    _, loss, _ = model(x, targets=y)
+                    assert loss is not None
                     loss = loss / train_config.gradient_accumulation_steps
-                loss.backward()
+                scaler.scale(loss).backward()
 
-        # Gradient clipping
         if train_config.grad_clip != 0.0:
+            scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), train_config.grad_clip)
 
-        optimizer.step()
+        scaler.step(optimizer)
+        scaler.update()
 
     if master_process:
-        logger.info("Training complete.")
-
-        end_time = time.time()
-        training_time_seconds = end_time - start_time
+        elapsed = time.time() - start_time
+        logger.info(f"Training finished in {elapsed:.1f}s.")
 
         plt.figure(figsize=(10, 6))
         plt.plot(history_iters, history_train_loss, label="Train Loss")
         plt.plot(history_iters, history_val_loss, label="Val Loss")
         plt.xlabel("Iterations")
         plt.ylabel("Loss")
-        plt.title("Training and Validation Loss Curve")
+        plt.title("MoE-LM Training and Validation Loss")
         plt.legend()
         plt.grid(True)
-        loss_curve_path = out_dir / "loss_curve.png"
-        plt.savefig(str(loss_curve_path))
+        plt.savefig(str(out_dir / "loss_curve.png"))
         plt.close()
 
-        total_params = sum(p.numel() for p in raw_model.parameters())
-        trainable_params = sum(
-            p.numel() for p in raw_model.parameters() if p.requires_grad
-        )
-
+        total_params, active_params = raw_model.count_parameters()
         final_train_loss = (
             f"{history_train_loss[-1]:.4f}" if history_train_loss else "N/A"
         )
@@ -437,44 +412,38 @@ def main():
 
 ## Architecture
 - **Block Size:** {model_config.block_size}
+- **Vocab Size (padded):** {model_config.vocab_size:,}
 - **Layers:** {model_config.n_layer}
-- **Heads:** {model_config.n_head}
-- **KV Heads:** {model_config.n_kv_head}
-- **Embedding Size:** {model_config.n_embd}
-- **Dropout:** {model_config.dropout}
-- **Total Experts (MoE):** {model_config.n_experts}
-- **Experts Per Token:** {model_config.num_experts_per_tok}
+- **Query Heads / KV Heads:** {model_config.n_head} / {model_config.n_kv_head}
+- **Embedding Dim:** {model_config.n_embd}
+- **Experts (Total / Active per Token):** {model_config.n_experts} / {model_config.num_experts_per_tok}
+- **Aux Load-Balancing Coef:** {model_config.aux_loss_coef}
 
 ## Parameters
 - **Total Parameters:** {total_params:,}
-- **Trainable Parameters:** {trainable_params:,}
+- **Active Parameters / Token:** {active_params:,}
 
-## Training Details
-- **Total Iterations:** {train_config.max_iters}
-- **Training Time:** {training_time_seconds:.2f} seconds ({training_time_seconds / 60:.2f} minutes)
+## Training Summary
+- **Iterations:** {train_config.max_iters}
+- **Elapsed Time:** {elapsed:.2f}s ({elapsed / 60:.2f} min)
 - **Final Train Loss:** {final_train_loss}
 - **Final Val Loss:** {final_val_loss}
 - **Best Val Loss:** {best_val_loss:.4f}
 
-## Configuration
-```python
-{train_config.__dict__}
-```
-
 ## Loss Curve
 ![Loss Curve](./loss_curve.png)
 
-## Sample Outputs Generated During Training
+## Evaluation Samples
 """
         for step_num, text in sample_outputs:
             report_md += f"\n### Step {step_num}\n```text\n{text}\n```\n"
 
         report_path = out_dir / "training_report.md"
-        report_path.write_text(report_md)
-        logger.info(f"Training report saved to {report_path}")
+        report_path.write_text(report_md, encoding="utf-8")
+        logger.info(f"Saved training report to {report_path}")
 
-        if train_config.wandb_log:
-            wandb.finish()
+        if wandb_run is not None:
+            wandb_run.finish()
 
     if ddp:
         destroy_process_group()

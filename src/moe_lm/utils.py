@@ -1,23 +1,21 @@
-"""
-Utility functions for the Tiny Shakespeare GPT project.
-"""
+"""Logging, distributed setup, reproducibility, and checkpoint utilities."""
 
-import os
 import logging
+import os
 from pathlib import Path
-import torch
+from typing import Any
+
 import safetensors.torch
+import torch
 from torch.distributed import init_process_group
 
-from tiny_shakespeare_gpt.model import GPT, GPTConfig
+from moe_lm.model import GPT, GPTConfig
 
 
 def setup_logging(name: str, level: int = logging.INFO) -> logging.Logger:
-    """Setup a standard logger."""
     logger = logging.getLogger(name)
     logger.setLevel(level)
 
-    # Avoid duplicate logs
     if not logger.handlers:
         handler = logging.StreamHandler()
         formatter = logging.Formatter(
@@ -31,15 +29,11 @@ def setup_logging(name: str, level: int = logging.INFO) -> logging.Logger:
 
 
 def get_project_root() -> Path:
-    """Get the absolute path to the project root directory."""
     return Path(__file__).resolve().parent.parent.parent
 
 
-def setup_ddp() -> dict:
-    """
-    Setup Distributed Data Parallel (DDP) if available.
-    Returns a dictionary with ddp settings.
-    """
+def setup_ddp() -> dict[str, Any]:
+    """Initialize DDP when launched via torchrun; fall back to gloo if GPUs are absent."""
     ddp = int(os.environ.get("RANK", -1)) != -1
     if ddp:
         ddp_local_world_size = int(os.environ["LOCAL_WORLD_SIZE"])
@@ -79,17 +73,15 @@ def setup_ddp() -> dict:
     }
 
 
-def load_checkpoint(device: str, model_dir: Path) -> tuple[GPT, dict]:
-    """
-    Load a trained model checkpoint and metadata.
-    """
+def load_checkpoint(device: str, model_dir: Path) -> tuple[GPT, dict[str, Any]]:
+    """Restore model weights from safetensors and training metadata from ckpt_meta.pt."""
     model_ckpt_path = model_dir / "model.safetensors"
     meta_ckpt_path = model_dir / "ckpt_meta.pt"
 
     if not model_ckpt_path.exists() or not meta_ckpt_path.exists():
         raise FileNotFoundError(
             f"Checkpoint not found at {model_ckpt_path} or {meta_ckpt_path}. "
-            "Please run training first."
+            "Run training first."
         )
 
     torch.serialization.add_safe_globals([GPTConfig])
@@ -104,8 +96,7 @@ def load_checkpoint(device: str, model_dir: Path) -> tuple[GPT, dict]:
     return model, meta
 
 
-def set_seed(seed: int):
-    """Set random seed for reproducibility."""
+def set_seed(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed(seed)

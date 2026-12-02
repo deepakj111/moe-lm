@@ -3,8 +3,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "tiny-shakespeare-gpt"
+name = "moe-lm"
 version = "0.1.0"
+description = "Sparse Mixture-of-Experts causal language model trained from scratch on ML arXiv abstracts"
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=2.4.6",
@@ -27,7 +28,7 @@ dependencies = [
 pythonpath = ["src"]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/tiny_shakespeare_gpt", "scripts"]
+packages = ["src/moe_lm", "scripts"]
 
 [project.scripts]
 train = "scripts.train:main"

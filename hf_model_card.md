@@ -7,74 +7,50 @@ tags:
 - causal-lm
 - moe
 datasets:
-- tiny_shakespeare
+- CShorten/ML-ArXiv-Papers
 ---
 
-# Tiny Shakespeare GPT (MoE)
+# MoE-LM
 
-This is a small custom Generative Pre-trained Transformer (GPT) model trained on the Tiny Shakespeare dataset. It features a Mixture of Experts (MoE) architecture and Grouped-Query Attention (GQA).
+A decoder-only Sparse Mixture-of-Experts (MoE) language model trained from scratch on machine learning arXiv paper titles and abstracts (`CShorten/ML-ArXiv-Papers`).
 
-👉 **[Try the Live Streamlit App](https://deepakj111-tiny-shakespeare-gpt.streamlit.app/)**
+## Architecture
 
-## Model Details
+- **Decoder**: 4 Transformer layers, `n_embd=256`, `block_size=256`
+- **Total Parameters**: `32,549,120` (`18,393,344` active per token)
+- **Attention**: Grouped-Query Attention (`n_head=4`, `n_kv_head=2`) with RoPE and SDPA
+- **FFN**: Sparse MoE (`8` SwiGLU experts, top-`2` routing, Switch load-balancing loss `aux_loss_coef=0.01`)
+- **Normalization**: Pre-norm RMSNorm, bias-free projections, weight-tied embeddings
+- **Tokenizer**: `tiktoken` `gpt2` BPE (`50,257` tokens, padded to `50,304`)
 
-- **Architecture:** GPT with Mixture of Experts (MoE)
-- **Total Parameters:** 32,101,504
-- **Block Size (Context Window):** 256 tokens
-- **Layers:** 4
-- **Heads:** 4
-- **KV Heads:** 2 (Grouped-Query Attention)
-- **Embedding Size:** 128
-- **Total Experts (MoE):** 8
-- **Experts Per Token:** 2
+## Training Results
 
-## Training Details
-
-- **Dataset:** Tiny Shakespeare
-- **Total Iterations:** 500
-- **Final Train Loss:** 3.6204
-- **Final Validation Loss:** 4.8322 (Best: 4.7383)
-
-### Hyperparameters
-- Batch Size: 3
-- Max Iters: 500
-- Learning Rate: 0.001 (Min LR: 0.0001)
-- Warmup Iters: 100
-- Weight Decay: 0.1
-- Gradient Accumulation Steps: 16
-
-## Usage
-
-You can use this model by cloning the original repository, as it requires the custom architecture implementation.
-
-```python
-import torch
-from src.tiny_shakespeare_gpt.model import GPT, GPTConfig
-
-# Load the configuration and initialize the model
-config = GPTConfig(
-    block_size=256,
-    n_layer=4,
-    n_head=4,
-    n_kv_head=2,
-    n_embd=128,
-    n_experts=8,
-    num_experts_per_tok=2
-)
-model = GPT(config)
-
-# Load the weights from the safetensors file
-# Using load_model handles tied weights (e.g. tok_emb and lm_head) properly
-from safetensors.torch import load_model
-load_model(model, "model.safetensors")
-
-model.eval()
-model.to('cuda' if torch.cuda.is_available() else 'cpu')
-
-# You can now generate text using the `model.generate` method
-# (assuming you have the tokenizer loaded from the original repo)
-```
+- **Corpus**: `10,000` unique papers from `CShorten/ML-ArXiv-Papers` (`1,954,154` train tokens / `221,823` val tokens)
+- **Schedule**: `500` iterations, `batch_size=8`, `gradient_accumulation_steps=4`, cosine LR (`6e-4` -> `6e-5`, `50`-step warmup), `bfloat16`
+- **Final Train Loss**: `4.2839`
+- **Best Validation Loss**: `3.7427`
 
 ## Loss Curve
 
 ![Loss Curve](./loss_curve.png)
+
+## Usage
+
+```python
+import torch
+from safetensors.torch import load_model
+from moe_lm.model import GPT, GPTConfig
+from moe_lm.tokenizer import BPETokenizer
+
+config = GPTConfig()
+model = GPT(config)
+load_model(model, "model.safetensors")
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+model.to(device).eval()
+
+tokenizer = BPETokenizer("gpt2")
+idx = torch.tensor(tokenizer.encode("Title: "), dtype=torch.long, device=device)[None, ...]
+out = model.generate(idx, max_new_tokens=128, temperature=0.8, top_k=50)
+print(tokenizer.decode(out[0].tolist()))
+```

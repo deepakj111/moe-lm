@@ -1,3 +1,1 @@
-"""
-Tests for tiny_shakespeare_gpt.
-"""
+"""Tests for moe_lm."""

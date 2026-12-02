@@ -1,29 +1,22 @@
-from tiny_shakespeare_gpt.tokenizer import BPETokenizer
+from moe_lm.tokenizer import BPETokenizer
 
 
-def test_bpe_tokenizer():
+def test_bpe_tokenizer_gpt2():
     tokenizer = BPETokenizer("gpt2")
-
-    # Vocabulary size should be large (gpt2 is 50257)
     assert tokenizer.vocab_size == 50257
+    assert tokenizer.padded_vocab_size(64) == 50304
 
-    # Test encoding
-    text = "hello world, this is a BPE test!"
+    text = "Title: Sparse Mixture of Experts for Language Modeling"
     encoded = tokenizer.encode(text)
     assert isinstance(encoded, list)
     assert len(encoded) > 0
-    assert all(isinstance(token, int) for token in encoded)
-
-    # Test decoding roundtrip
-    decoded = tokenizer.decode(encoded)
-    assert decoded == text
+    assert all(isinstance(tok, int) for tok in encoded)
+    assert tokenizer.decode(encoded) == text
 
 
 def test_bpe_tokenizer_cl100k():
     tokenizer = BPETokenizer("cl100k_base")
-
-    # Vocabulary size for cl100k_base (GPT-4)
     assert tokenizer.vocab_size == 100277
 
-    text = "Testing GPT-4 tokenizer."
+    text = "Testing cl100k_base roundtrip."
     assert tokenizer.decode(tokenizer.encode(text)) == text

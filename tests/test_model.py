@@ -1,159 +1,197 @@
-"""
-Unit tests for the GPT model architecture components.
-Includes tests for configuration, RMSNorm, SwiGLU FeedForward, RoPE,
-Causal Self Attention, Blocks, and the complete GPT model.
-"""
+"""Unit tests for MoE-LM architecture components and KV-cached inference."""
 
+import pytest
 import torch
-from tiny_shakespeare_gpt.model import (
+
+from moe_lm.model import (
+    GPT,
+    Block,
+    CausalSelfAttention,
+    FeedForward,
     GPTConfig,
     RMSNorm,
-    FeedForward,
-    precompute_freqs_cis,
+    SparseMoE,
     apply_rotary_emb,
-    CausalSelfAttention,
-    Block,
-    GPT,
+    precompute_freqs_cis,
 )
 
 
-def test_gpt_config():
+def test_gpt_config_validation():
     config = GPTConfig()
-
-    # Check default attributes exist
-    assert config.vocab_size == 200064
-    assert config.n_layer == 6
+    assert config.vocab_size == 50304
+    assert config.n_layer == 4
     assert config.bias is False
+
+    with pytest.raises(ValueError, match="divisible by n_head"):
+        GPTConfig(n_embd=100, n_head=6)
+
+    with pytest.raises(ValueError, match="num_experts_per_tok"):
+        GPTConfig(n_experts=4, num_experts_per_tok=5)
 
 
 def test_rmsnorm():
     torch.manual_seed(42)
-    dim = 384
-    norm = RMSNorm(dim)
-
-    # Create batch of shape (batch_size, seq_len, dim)
-    x = torch.randn(2, 128, dim)
+    norm = RMSNorm(128)
+    x = torch.randn(2, 32, 128)
     out = norm(x)
 
-    # Output should preserve shape
     assert out.shape == x.shape
-
-    # RMSNorm ensures the root mean square of the output is approx 1
     rms = torch.sqrt(out.pow(2).mean(-1))
     assert torch.allclose(rms, torch.ones_like(rms), atol=1e-5)
 
 
 def test_feedforward():
     torch.manual_seed(42)
-    config = GPTConfig(n_embd=384, dropout=0.0, bias=False)
+    config = GPTConfig(n_embd=128, dropout=0.0, bias=False)
     ffn = FeedForward(config)
+    x = torch.randn(2, 32, config.n_embd)
+    assert ffn(x).shape == x.shape
 
-    # Create batch of shape (batch_size, seq_len, n_embd)
-    x = torch.randn(2, 128, config.n_embd)
-    out = ffn(x)
 
-    # Output should preserve shape
+def test_sparse_moe_aux_loss_and_grad():
+    torch.manual_seed(42)
+    config = GPTConfig(
+        n_embd=64, n_head=4, n_kv_head=2, n_experts=4, num_experts_per_tok=2
+    )
+    moe = SparseMoE(config)
+    x = torch.randn(2, 16, config.n_embd, requires_grad=True)
+    out, aux_loss = moe(x)
+
     assert out.shape == x.shape
+    assert aux_loss.ndim == 0
+    assert aux_loss.item() >= 1.0 - 1e-4
+
+    (out.sum() + aux_loss).backward()
+    assert moe.router.gate.weight.grad is not None
+    assert x.grad is not None
 
 
 def test_rope():
     dim = 64
-    seq_len = 128
-
+    seq_len = 64
     freqs_cis = precompute_freqs_cis(dim, seq_len)
     assert freqs_cis.shape == (seq_len, dim // 2)
 
-    # Test applying rope
     xq = torch.randn(2, seq_len, 4, dim)
     xk = torch.randn(2, seq_len, 2, dim)
-
     xq_out, xk_out = apply_rotary_emb(xq, xk, freqs_cis)
-
     assert xq_out.shape == xq.shape
     assert xk_out.shape == xk.shape
 
 
-def test_causal_self_attention():
+def test_causal_self_attention_and_chunked_kv_cache():
     torch.manual_seed(42)
-    # Use a small config
-    config = GPTConfig(n_embd=128, n_head=4, n_kv_head=2, dropout=0.0, bias=False)
+    config = GPTConfig(
+        block_size=32, n_embd=64, n_head=4, n_kv_head=2, dropout=0.0, bias=False
+    )
     attn = CausalSelfAttention(config)
+    attn.eval()
 
-    seq_len = 64
-    x = torch.randn(2, seq_len, config.n_embd)
-    freqs_cis = precompute_freqs_cis(config.n_embd // config.n_head, seq_len)
+    x = torch.randn(1, 10, config.n_embd)
+    freqs_cis = precompute_freqs_cis(config.n_embd // config.n_head, config.block_size)
 
-    out, _ = attn(x, freqs_cis)
+    full_out, _ = attn(x, freqs_cis[:10])
 
-    assert out.shape == x.shape
+    # Chunked prefill (6 tokens then 4 tokens) should match uncached full attention.
+    cache_k = torch.zeros(1, config.block_size, config.n_kv_head, 16)
+    cache_v = torch.zeros_like(cache_k)
+    out_p1, cache = attn(
+        x[:, :6], freqs_cis[:6], start_pos=0, kv_cache=(cache_k, cache_v)
+    )
+    out_p2, _ = attn(x[:, 6:], freqs_cis[6:10], start_pos=6, kv_cache=cache)
+    chunked_out = torch.cat([out_p1, out_p2], dim=1)
+
+    assert torch.allclose(full_out, chunked_out, atol=1e-5)
 
 
 def test_block():
     torch.manual_seed(42)
-    config = GPTConfig(n_embd=128, n_head=4, n_kv_head=2, dropout=0.0, bias=False)
+    config = GPTConfig(n_embd=64, n_head=4, n_kv_head=2, dropout=0.0, bias=False)
     block = Block(config)
-
-    seq_len = 64
-    x = torch.randn(2, seq_len, config.n_embd)
-    freqs_cis = precompute_freqs_cis(config.n_embd // config.n_head, seq_len)
-
-    out, _ = block(x, freqs_cis)
+    x = torch.randn(2, 16, config.n_embd)
+    freqs_cis = precompute_freqs_cis(config.n_embd // config.n_head, 16)
+    out, _, aux_loss = block(x, freqs_cis)
     assert out.shape == x.shape
+    assert aux_loss.ndim == 0
 
 
-def test_gpt():
+def test_gpt_forward_and_param_counts():
     torch.manual_seed(42)
-    # small config for quick testing
-    config = GPTConfig(vocab_size=100, n_embd=128, n_layer=2, n_head=4, n_kv_head=2)
+    config = GPTConfig(
+        vocab_size=128,
+        block_size=64,
+        n_embd=64,
+        n_layer=2,
+        n_head=4,
+        n_kv_head=2,
+        n_experts=4,
+        num_experts_per_tok=2,
+    )
     model = GPT(config)
+    assert torch.equal(model.tok_emb.weight, model.lm_head.weight)
 
-    # Check weight tying
-    assert torch.all(model.tok_emb.weight == model.lm_head.weight)
+    total_params, active_params = model.count_parameters()
+    assert total_params > active_params > 0
 
-    # Test forward pass without targets
-    idx = torch.randint(0, config.vocab_size, (2, 64))
+    idx = torch.randint(0, config.vocab_size, (2, 32))
     logits, loss, _ = model(idx)
-
-    # logits shape should be (B, 1, vocab_size) during inference
     assert logits.shape == (2, 1, config.vocab_size)
     assert loss is None
 
-    # Test forward pass with targets
-    targets = torch.randint(0, config.vocab_size, (2, 64))
+    targets = torch.randint(0, config.vocab_size, (2, 32))
     logits, loss, _ = model(idx, targets=targets)
+    assert logits.shape == (2, 32, config.vocab_size)
+    assert loss is not None and loss.item() > 0
+    assert model.last_aux_loss is not None and model.last_ce_loss is not None
 
-    # logits shape should be (B, T, vocab_size) during training
-    assert logits.shape == (2, 64, config.vocab_size)
-    assert loss is not None
-    assert loss.item() > 0
+
+def test_kv_cache_generation_parity():
+    torch.manual_seed(42)
+    config = GPTConfig(
+        vocab_size=128,
+        block_size=32,
+        n_embd=64,
+        n_layer=2,
+        n_head=4,
+        n_kv_head=2,
+        n_experts=4,
+        num_experts_per_tok=2,
+    )
+    model = GPT(config)
+    model.eval()
+
+    prompt = torch.randint(0, config.vocab_size, (1, 5))
+    gen = torch.Generator().manual_seed(123)
+    out_batch = model.generate(
+        prompt, max_new_tokens=6, temperature=0.8, top_k=10, generator=gen
+    )
+
+    gen_stream = torch.Generator().manual_seed(123)
+    streamed = list(
+        model.stream_generate(
+            prompt, max_new_tokens=6, temperature=0.8, top_k=10, generator=gen_stream
+        )
+    )
+    out_stream = torch.cat([prompt, *streamed], dim=1)
+
+    assert out_batch.shape == (1, 11)
+    assert torch.equal(out_batch, out_stream)
+
+    # Greedy KV-cached step should match uncached full forward argmax.
+    uncached_logits, _, _ = model(out_batch[:, :-1])
+    assert torch.equal(
+        uncached_logits[:, -1, :].argmax(dim=-1),
+        model.generate(out_batch[:, :-1], max_new_tokens=1, temperature=0.0)[:, -1],
+    )
 
 
 def test_configure_optimizers():
     config = GPTConfig(
-        vocab_size=100, n_embd=128, n_layer=2, n_head=4, n_kv_head=2, bias=True
+        vocab_size=128, n_embd=64, n_layer=2, n_head=4, n_kv_head=2, bias=True
     )
     model = GPT(config)
-
     optimizer = model.configure_optimizers(
-        weight_decay=0.1, learning_rate=1e-3, betas=(0.9, 0.999), device_type="cpu"
+        weight_decay=0.1, learning_rate=1e-3, betas=(0.9, 0.95), device_type="cpu"
     )
     assert isinstance(optimizer, torch.optim.AdamW)
-
-    # Check that there are two parameter groups (decay and no decay)
     assert len(optimizer.param_groups) == 2
-
-
-def test_generate():
-    torch.manual_seed(42)
-    config = GPTConfig(vocab_size=100, n_embd=64, n_layer=1, n_head=2, n_kv_head=1)
-    model = GPT(config)
-    model.eval()
-
-    # Provide a starting sequence of 4 tokens for 2 sequences in a batch
-    idx = torch.randint(0, config.vocab_size, (2, 4))
-
-    # Generate 5 new tokens
-    out = model.generate(idx, max_new_tokens=5, top_k=5)
-
-    # Output should have 4 + 5 = 9 tokens
-    assert out.shape == (2, 9)

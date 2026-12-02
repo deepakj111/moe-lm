@@ -1,28 +1,27 @@
-"""
-FastAPI Server to serve the GPT model.
-Provides a REST API and Server-Sent Events (SSE) streaming endpoint for real-time text generation.
-"""
+"""FastAPI inference server with SSE token streaming."""
 
-import os
-import json
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager, nullcontext
 import asyncio
+import json
+import os
+from pathlib import Path
 import queue
 import threading
-import anyio
-import torch
-import torch.nn.functional as F
-from typing import AsyncGenerator
-from fastapi import FastAPI, HTTPException, Depends, Request
-from fastapi.responses import StreamingResponse, FileResponse
-from fastapi.staticfiles import StaticFiles
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from pydantic_settings import BaseSettings
-from contextlib import asynccontextmanager, nullcontext
-from tiny_shakespeare_gpt.tokenizer import BPETokenizer
-from tiny_shakespeare_gpt.utils import get_project_root, setup_logging, load_checkpoint
+from typing import Any
 
-# Setup logging
+import anyio
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from pydantic_settings import BaseSettings, SettingsConfigDict
+import torch
+
+from moe_lm.tokenizer import BPETokenizer
+from moe_lm.utils import get_project_root, load_checkpoint, setup_logging
+
 logger = setup_logging(__name__)
 
 
@@ -33,8 +32,7 @@ class ServerSettings(BaseSettings):
     cors_origins: list[str] = ["*"]
     max_concurrent_requests: int = 2
 
-    class Config:
-        env_file = ".env"
+    model_config = SettingsConfigDict(env_file=".env")
 
 
 settings = ServerSettings()
@@ -45,18 +43,31 @@ class InferenceEngine:
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         logger.info(f"Using device: {self.device}")
 
-        from pathlib import Path
-
-        model_dir_path = Path(model_dir)
-
         try:
-            self.model, _ = load_checkpoint(self.device, model_dir_path)
-            logger.info("Model loaded successfully.")
+            self.model, meta = load_checkpoint(self.device, Path(model_dir))
+            self.model.eval()
         except FileNotFoundError as e:
-            raise RuntimeError(str(e))
+            raise RuntimeError(str(e)) from e
 
-        self.tokenizer = BPETokenizer()
-        logger.info("Tokenizer loaded successfully.")
+        encoding_name = meta.get("encoding_name", "gpt2")
+        self.tokenizer = BPETokenizer(encoding_name)
+        logger.info(f"Loaded model and tokenizer ({encoding_name}).")
+
+    def _autocast_ctx(self) -> Any:
+        if not self.device.startswith("cuda"):
+            return nullcontext()
+        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        return torch.autocast(device_type="cuda", dtype=dtype)
+
+    def _prepare_inputs(
+        self, prompt: str, seed: int
+    ) -> tuple[torch.Tensor, torch.Generator]:
+        generator = torch.Generator(device=self.device)
+        generator.manual_seed(seed)
+        start_prompt = prompt if prompt else "\n"
+        start_ids = self.tokenizer.encode(start_prompt)
+        x = torch.tensor(start_ids, dtype=torch.long, device=self.device)[None, ...]
+        return x, generator
 
     def generate(
         self,
@@ -66,36 +77,20 @@ class InferenceEngine:
         top_k: int,
         seed: int,
     ) -> str:
-        generator = torch.Generator(device=self.device)
-        generator.manual_seed(seed)
-
-        start_prompt = prompt if prompt else "\n"
-        start_ids = self.tokenizer.encode(start_prompt)
-        x = torch.tensor(start_ids, dtype=torch.long, device=self.device)[None, ...]
-
-        ctx = (
-            torch.autocast(
-                device_type=self.device,
-                dtype=torch.bfloat16
-                if torch.cuda.is_bf16_supported()
-                else torch.float16,
-            )
-            if self.device.startswith("cuda")
-            else nullcontext()
-        )
+        x, generator = self._prepare_inputs(prompt, seed)
+        prompt_len = min(x.size(1), self.model.config.block_size)
 
         with torch.no_grad():
-            with ctx:
+            with self._autocast_ctx():
                 y = self.model.generate(
                     x,
                     max_new_tokens,
                     temperature=temperature,
-                    top_k=top_k,
+                    top_k=top_k if top_k > 0 else None,
                     generator=generator,
                 )
 
-        output_text = self.tokenizer.decode(y[0].tolist())
-        return output_text[len(start_prompt) :]
+        return self.tokenizer.decode(y[0, prompt_len:].tolist())
 
     def generate_stream_worker(
         self,
@@ -104,99 +99,20 @@ class InferenceEngine:
         temperature: float,
         top_k: int,
         seed: int,
-        q: queue.Queue,
-    ):
+        q: queue.Queue[str | None],
+    ) -> None:
         try:
-            generator = torch.Generator(device=self.device)
-            generator.manual_seed(seed)
-
-            start_prompt = prompt if prompt else "\n"
-            start_ids = self.tokenizer.encode(start_prompt)
-            x = torch.tensor(start_ids, dtype=torch.long, device=self.device)[None, ...]
-
-            B, T = x.shape
-            if T > self.model.config.block_size:
-                x = x[:, -self.model.config.block_size :]
-                T = x.shape[1]
-
-            ctx = (
-                torch.autocast(
-                    device_type=self.device,
-                    dtype=torch.bfloat16
-                    if torch.cuda.is_bf16_supported()
-                    else torch.float16,
-                )
-                if self.device.startswith("cuda")
-                else nullcontext()
-            )
-
+            x, generator = self._prepare_inputs(prompt, seed)
             with torch.no_grad():
-                with ctx:
-                    # Initialize KV cache
-                    kv_caches = []
-                    for _ in self.model.blocks:
-                        cache_k = torch.zeros(
-                            (
-                                B,
-                                self.model.config.block_size,
-                                self.model.config.n_kv_head,
-                                self.model.config.n_embd // self.model.config.n_head,
-                            ),
-                            dtype=self.model.tok_emb.weight.dtype,
-                            device=self.device,
-                        )
-                        cache_v = torch.zeros_like(cache_k)
-                        kv_caches.append((cache_k, cache_v))
-
-                    logits, _, kv_caches = self.model(
-                        x, start_pos=0, kv_caches=kv_caches
-                    )
-
-                    next_token_logits = logits[:, -1, :] / temperature
-                    if top_k is not None:
-                        v, _ = torch.topk(
-                            next_token_logits, min(top_k, next_token_logits.size(-1))
-                        )
-                        next_token_logits[next_token_logits < v[:, [-1]]] = -float(
-                            "Inf"
-                        )
-                    probs = F.softmax(next_token_logits, dim=-1)
-                    idx_next = torch.multinomial(
-                        probs, num_samples=1, generator=generator
-                    )
-
-                    start_pos = T
-
-                    # Yield first token
-                    token_str = self.tokenizer.decode(idx_next[0].tolist())
-                    q.put(token_str)
-
-                    for _ in range(1, max_new_tokens):
-                        if start_pos >= self.model.config.block_size:
-                            break
-
-                        logits, _, kv_caches = self.model(
-                            idx_next, start_pos=start_pos, kv_caches=kv_caches
-                        )
-
-                        next_token_logits = logits[:, -1, :] / temperature
-                        if top_k is not None:
-                            v, _ = torch.topk(
-                                next_token_logits,
-                                min(top_k, next_token_logits.size(-1)),
-                            )
-                            next_token_logits[next_token_logits < v[:, [-1]]] = -float(
-                                "Inf"
-                            )
-                        probs = F.softmax(next_token_logits, dim=-1)
-                        idx_next = torch.multinomial(
-                            probs, num_samples=1, generator=generator
-                        )
-
-                        start_pos += 1
-
-                        token_str = self.tokenizer.decode(idx_next[0].tolist())
-                        q.put(token_str)
+                with self._autocast_ctx():
+                    for token_tensor in self.model.stream_generate(
+                        x,
+                        max_new_tokens=max_new_tokens,
+                        temperature=temperature,
+                        top_k=top_k if top_k > 0 else None,
+                        generator=generator,
+                    ):
+                        q.put(self.tokenizer.decode(token_tensor[0].tolist()))
         except Exception as e:
             logger.error(f"Error during stream generation: {e}")
         finally:
@@ -204,25 +120,23 @@ class InferenceEngine:
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
-    # Setup
+async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     engine = InferenceEngine(settings.model_dir)
     app.state.engine = engine
     app.state.generate_semaphore = asyncio.Semaphore(settings.max_concurrent_requests)
     yield
-    # Teardown
     logger.info("Shutting down server.")
     del engine
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
 
-app = FastAPI(title="Tiny Shakespeare GPT API", lifespan=lifespan)
+app = FastAPI(title="MoE-LM Inference API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
-    allow_credentials=True,
+    allow_credentials=(settings.cors_origins != ["*"]),
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -232,10 +146,10 @@ app.mount("/static", StaticFiles(directory=static_dir), name="static")
 
 
 class GenerateRequest(BaseModel):
-    prompt: str = "\n"
-    max_new_tokens: int = 500
+    prompt: str = "Title: "
+    max_new_tokens: int = 256
     temperature: float = 0.8
-    top_k: int = 200
+    top_k: int = 50
     stream: bool = False
     seed: int = 1337
 
@@ -246,20 +160,20 @@ class GenerateResponse(BaseModel):
 
 def get_engine(request: Request) -> InferenceEngine:
     if not hasattr(request.app.state, "engine"):
-        raise HTTPException(status_code=503, detail="Inference engine not loaded yet")
+        raise HTTPException(status_code=503, detail="Inference engine not loaded")
     return request.app.state.engine
 
 
 def get_semaphore(request: Request) -> asyncio.Semaphore:
     if not hasattr(request.app.state, "generate_semaphore"):
-        raise HTTPException(status_code=503, detail="Semaphore not loaded yet")
+        raise HTTPException(status_code=503, detail="Concurrency semaphore not ready")
     return request.app.state.generate_semaphore
 
 
 async def generate_stream(
     request: GenerateRequest, engine: InferenceEngine
 ) -> AsyncGenerator[str, None]:
-    q = queue.Queue()
+    q: queue.Queue[str | None] = queue.Queue()
     thread = threading.Thread(
         target=engine.generate_stream_worker,
         args=(
@@ -270,6 +184,7 @@ async def generate_stream(
             request.seed,
             q,
         ),
+        daemon=True,
     )
     thread.start()
 
@@ -283,12 +198,12 @@ async def generate_stream(
 
 
 @app.get("/")
-async def root():
+async def root() -> FileResponse:
     return FileResponse(os.path.join(static_dir, "index.html"))
 
 
 @app.get("/health")
-async def health():
+async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
@@ -307,7 +222,7 @@ async def generate_text(
     request: GenerateRequest,
     engine: InferenceEngine = Depends(get_engine),
     semaphore: asyncio.Semaphore = Depends(get_semaphore),
-):
+) -> Any:
     await semaphore.acquire()
 
     if request.stream:
@@ -315,23 +230,22 @@ async def generate_text(
             stream_with_semaphore(generate_stream(request, engine), semaphore),
             media_type="text/event-stream",
         )
-    else:
-        try:
-            # Offload non-streaming inference to a background thread
-            output_text = await anyio.to_thread.run_sync(
-                engine.generate,
-                request.prompt,
-                request.max_new_tokens,
-                request.temperature,
-                request.top_k,
-                request.seed,
-            )
-            return GenerateResponse(text=output_text)
-        finally:
-            semaphore.release()
+
+    try:
+        output_text = await anyio.to_thread.run_sync(
+            engine.generate,
+            request.prompt,
+            request.max_new_tokens,
+            request.temperature,
+            request.top_k,
+            request.seed,
+        )
+        return GenerateResponse(text=output_text)
+    finally:
+        semaphore.release()
 
 
-def main():
+def main() -> None:
     import uvicorn
 
     uvicorn.run(app, host=settings.host, port=settings.port)
